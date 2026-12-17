@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Build output
+dist/
+release/
+
+# Environment files with secrets
+.env.local
+
+# IDE
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Home Assistant generated files (Docker dev runtime)
+config/.storage/
+config/.cache/
+config/.cloud/
+config/.HA_VERSION
+config/.ha_run.lock
+config/blueprints/
+config/tts/
+config/home-assistant_v2.db*
+config/home-assistant.log*
+config/custom_components/
+.gitattributes

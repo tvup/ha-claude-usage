@@ -1,0 +1,13 @@
+{
+  "domain": "claude_usage",
+  "name": "Claude Usage",
+  "version": "1.2.8",
+  "config_flow": true,
+  "iot_class": "cloud_polling",
+  "documentation": "https://github.com/tvup/ha-claude-usage",
+  "issue_tracker": "https://github.com/tvup/ha-claude-usage/issues",
+  "requirements": [],
+  "dependencies": [],
+  "codeowners": ["@tvup"],
+  "homeassistant": "2024.1.0"
+}
