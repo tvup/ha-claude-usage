@@ -13,7 +13,6 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aioresponses import aioresponses
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -34,69 +33,70 @@ from custom_components.claude_usage.coordinator import (
 from custom_components.claude_usage.sensor import (
     SENSORS,
     ClaudeUsageSensor,
+    _scoped_description,
 )
 
-from .conftest import CF_CLEARANCE, ORG_ID, SESSION_KEY
+from .conftest import CF_CLEARANCE, ORG_ID, SESSION_KEY, mock_optional_endpoints
 
 _USAGE_URL = BASE_URL + USAGE_ENDPOINT.format(org_id=ORG_ID)
 
 # ── validate_credentials ────────────────────────────────────────────────────
 
 
-async def test_validate_credentials_success(fake_raw_api_data):
+async def test_validate_credentials_success(
+    hass: HomeAssistant, aioclient_mock, fake_raw_api_data
+):
     """HTTP 200 → returns parsed JSON without raising."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, payload=fake_raw_api_data, status=200)
-        result, _cookies = await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, json=fake_raw_api_data)
+    mock_optional_endpoints(aioclient_mock)
+    result, _cookies = await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
     assert result["session_5h"]["utilization"] == 42
 
 
-async def test_validate_credentials_session_expired():
+async def test_validate_credentials_session_expired(hass: HomeAssistant, aioclient_mock):
     """HTTP 401 without Cloudflare body → ConfigEntryAuthFailed('session_expired')."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, body="Unauthorized", status=401)
-        with pytest.raises(ConfigEntryAuthFailed, match="session_expired"):
-            await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, text="Unauthorized", status=401)
+    with pytest.raises(ConfigEntryAuthFailed, match="session_expired"):
+        await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
 
-async def test_validate_credentials_cloudflare_block():
+async def test_validate_credentials_cloudflare_block(hass: HomeAssistant, aioclient_mock):
     """HTTP 403 with Cloudflare body → ConfigEntryAuthFailed('cf_clearance_expired')."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, body="Just a moment... cloudflare", status=403)
-        with pytest.raises(ConfigEntryAuthFailed, match="cf_clearance_expired"):
-            await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, text="Just a moment... cloudflare", status=403)
+    with pytest.raises(ConfigEntryAuthFailed, match="cf_clearance_expired"):
+        await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
 
-async def test_validate_credentials_302_redirect():
+async def test_validate_credentials_302_redirect(hass: HomeAssistant, aioclient_mock):
     """HTTP 302 → ConfigEntryAuthFailed('session_expired')."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, status=302, headers={"Location": "https://claude.ai/login"})
-        with pytest.raises(ConfigEntryAuthFailed, match="session_expired"):
-            await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(
+        _USAGE_URL, status=302, headers={"Location": "https://claude.ai/login"}
+    )
+    with pytest.raises(ConfigEntryAuthFailed, match="session_expired"):
+        await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
 
-async def test_validate_credentials_unexpected_status():
+async def test_validate_credentials_unexpected_status(hass: HomeAssistant, aioclient_mock):
     """HTTP 500 → UpdateFailed."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, status=500, body="Internal Server Error")
-        with pytest.raises(UpdateFailed, match="500"):
-            await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, status=500, text="Internal Server Error")
+    with pytest.raises(UpdateFailed, match="500"):
+        await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
 
 # ── ClaudeUsageCoordinator ──────────────────────────────────────────────────
 
 
 async def test_coordinator_success_updates_metrics(
-    hass: HomeAssistant, mock_entry, fake_raw_api_data
+    hass: HomeAssistant, aioclient_mock, mock_entry, fake_raw_api_data
 ):
     """Successful fetch updates data and increments total_requests / last_response_ms."""
     mock_entry.add_to_hass(hass)
     coordinator = ClaudeUsageCoordinator(hass, mock_entry)
 
-    with aioresponses() as m:
-        m.get(_USAGE_URL, payload=fake_raw_api_data, status=200)
-        data = await coordinator._async_update_data()
+    aioclient_mock.get(_USAGE_URL, json=fake_raw_api_data)
+    mock_optional_endpoints(aioclient_mock)
+    data = await coordinator._async_update_data()
 
     assert data["session_5h"]["utilization"] == 42
     assert coordinator.metrics.total_requests == 1
@@ -106,38 +106,101 @@ async def test_coordinator_success_updates_metrics(
 
 
 async def test_coordinator_auth_failure_increments_failed(
-    hass: HomeAssistant, mock_entry
+    hass: HomeAssistant, aioclient_mock, mock_entry
 ):
     """Auth failure increments failed_requests and re-raises ConfigEntryAuthFailed."""
     mock_entry.add_to_hass(hass)
     coordinator = ClaudeUsageCoordinator(hass, mock_entry)
 
-    with aioresponses() as m:
-        m.get(_USAGE_URL, body="Unauthorized", status=401)
-        with pytest.raises(ConfigEntryAuthFailed):
-            await coordinator._async_update_data()
+    aioclient_mock.get(_USAGE_URL, text="Unauthorized", status=401)
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
 
     assert coordinator.metrics.total_requests == 1
     assert coordinator.metrics.failed_requests == 1
 
 
 async def test_coordinator_cookie_renewal(
-    hass: HomeAssistant, mock_entry, fake_raw_api_data
+    hass: HomeAssistant, aioclient_mock, mock_entry, fake_raw_api_data
 ):
     """When server sends a new cf_clearance cookie, cookie_renewals is incremented."""
     mock_entry.add_to_hass(hass)
     coordinator = ClaudeUsageCoordinator(hass, mock_entry)
 
-    with aioresponses() as m:
-        m.get(
-            _USAGE_URL,
-            payload=fake_raw_api_data,
-            status=200,
-            headers={"Set-Cookie": "cf_clearance=new-clearance-value; Path=/"},
-        )
-        await coordinator._async_update_data()
+    aioclient_mock.get(
+        _USAGE_URL,
+        json=fake_raw_api_data,
+        cookies={"cf_clearance": "new-clearance-value"},
+    )
+    mock_optional_endpoints(aioclient_mock)
+    await coordinator._async_update_data()
 
     assert coordinator.metrics.cookie_renewals == 1
+    assert mock_entry.data["cf_clearance"] == "new-clearance-value"
+
+
+# ── _transform ───────────────────────────────────────────────────────────────
+
+
+def test_transform_extended_payload(fake_raw_api_data):
+    """Limits, scoped limits, breakdown and credit are extracted from the payload."""
+    data = _transform(fake_raw_api_data)
+
+    assert data["session_5h"]["severity"] == "normal"
+    assert data["session_5h"]["is_active"] is True
+    assert data["weekly"]["severity"] == "warning"
+    assert data["breakdown"] == {"claude_code": 80, "chat": 20, "cowork": 0, "other": 0}
+    assert data["credit"]["used"] == 25.0
+    assert data["credit"]["remaining"] == 225.0
+    assert data["credit"]["limit"] == 250
+
+    (scoped,) = data["scoped_limits"]
+    assert scoped["key"] == "fable"
+    assert scoped["name"] == "Fable"
+    assert scoped["utilization"] == 30
+    assert scoped["allowance_percent_of_weekly"] == 50
+
+
+def test_transform_legacy_payload():
+    """A payload without the newer blocks yields empty/None values, not errors."""
+    data = _transform(
+        {"five_hour": {"utilization": 1.0, "resets_at": None}, "seven_day": None}
+    )
+
+    assert data["session_5h"]["utilization"] == 1.0
+    assert data["session_5h"]["severity"] is None
+    assert data["weekly"] is None
+    assert data["scoped_limits"] == []
+    assert data["breakdown"] == {}
+    assert data["credit"] is None
+
+
+def test_scoped_sensor_value_and_attributes(fake_raw_api_data):
+    """A scoped-limit sensor exposes its percentage and share attributes."""
+    coordinator = MagicMock()
+    coordinator.data = _transform(fake_raw_api_data)
+
+    description = _scoped_description(coordinator.data["scoped_limits"][0])
+    sensor = _make_sensor(coordinator, description)
+
+    assert description.key == "weekly_scoped_fable"
+    assert sensor.native_value == 30
+    assert sensor.extra_state_attributes["allowance_percent_of_weekly"] == 50
+
+
+def test_session_sensor_attributes(fake_raw_api_data):
+    """Session sensor carries severity / is_active / resets_at as attributes."""
+    coordinator = MagicMock()
+    coordinator.data = _transform(fake_raw_api_data)
+
+    session_desc = next(s for s in SENSORS if s.key == "session_utilization")
+    sensor = _make_sensor(coordinator, session_desc)
+
+    assert sensor.extra_state_attributes == {
+        "severity": "normal",
+        "is_active": True,
+        "resets_at": "2026-04-14T05:00:00+00:00",
+    }
 
 
 # ── UsageMetrics defaults ────────────────────────────────────────────────────
@@ -236,27 +299,35 @@ _PREPAID_URL = BASE_URL + OPTIONAL_ENDPOINTS["prepaid_credits"].format(org_id=OR
 
 
 async def test_fetch_includes_optional_endpoints(
-    fake_raw_api_data, fake_organization_data, fake_prepaid_credits_data
+    hass: HomeAssistant,
+    aioclient_mock,
+    fake_raw_api_data,
+    fake_organization_data,
+    fake_prepaid_credits_data,
 ):
     """Optional endpoints feed plan, usage credits and the raw payloads."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, payload=fake_raw_api_data, status=200)
-        m.get(_ORG_URL, payload=fake_organization_data, status=200)
-        m.get(_PREPAID_URL, payload=fake_prepaid_credits_data, status=200)
-        result, _cookies = await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, json=fake_raw_api_data)
+    mock_optional_endpoints(
+        aioclient_mock,
+        organization=fake_organization_data,
+        prepaid_credits=fake_prepaid_credits_data,
+    )
+    result, _cookies = await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
     assert result["subscription_type"] == "Max 5x"
     assert result["usage_credits"] == {"amount": 12.5, "amount_cents": 1250, "currency": "USD"}
     assert set(result["raw"]) == {"usage", "organization", "prepaid_credits"}
 
 
-async def test_optional_endpoint_failure_is_ignored(fake_raw_api_data):
+async def test_optional_endpoint_failure_is_ignored(
+    hass: HomeAssistant, aioclient_mock, fake_raw_api_data
+):
     """A failing optional endpoint never fails the update."""
-    with aioresponses() as m:
-        m.get(_USAGE_URL, payload=fake_raw_api_data, status=200)
-        m.get(_ORG_URL, status=404, body="Not found")
-        m.get(_PREPAID_URL, status=500, body="boom")
-        result, _cookies = await validate_credentials(SESSION_KEY, CF_CLEARANCE, ORG_ID)
+    aioclient_mock.get(_USAGE_URL, json=fake_raw_api_data)
+    aioclient_mock.get(_ORG_URL, status=404, text="Not found")
+    aioclient_mock.get(_PREPAID_URL, status=500, text="boom")
+    mock_optional_endpoints(aioclient_mock)
+    result, _cookies = await validate_credentials(hass, SESSION_KEY, CF_CLEARANCE, ORG_ID)
 
     assert result["session_5h"]["utilization"] == 42
     assert result["subscription_type"] is None
@@ -283,6 +354,7 @@ def test_transform_cloud_credits_and_limit_resets(fake_raw_api_data):
             {"expires_at": "2026-11-01T00:00:00+00:00"},
         ],
     }
+    del raw["iguana_necktie"]
     data = _transform(raw)
 
     assert data["cloud_credits"] == {
@@ -295,7 +367,8 @@ def test_transform_cloud_credits_and_limit_resets(fake_raw_api_data):
 
 
 def test_transform_unknown_sections_are_none(fake_raw_api_data):
-    data = _transform(fake_raw_api_data)
+    raw = {k: v for k, v in fake_raw_api_data.items() if k != "iguana_necktie"}
+    data = _transform(raw)
     assert data["cloud_credits"]["remaining"] is None
     assert data["limit_resets"]["count"] is None
 
@@ -324,7 +397,11 @@ def test_usage_sensor_exposes_resets_at(fake_usage_data):
 
     session_desc = next(s for s in SENSORS if s.key == "session_utilization")
     sensor = _make_sensor(coordinator, session_desc)
-    assert sensor.extra_state_attributes == {"resets_at": "2026-04-14T05:00:00+00:00"}
+    assert sensor.extra_state_attributes == {
+        "severity": None,
+        "is_active": None,
+        "resets_at": "2026-04-14T05:00:00+00:00",
+    }
 
 
 def test_transform_codenamed_sections(fake_raw_api_data):

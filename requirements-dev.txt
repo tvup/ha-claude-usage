@@ -1,3 +1,1 @@
-pytest-asyncio==0.24.0
-pytest-homeassistant-custom-component==0.13.192
-aioresponses==0.7.6
+pytest-homeassistant-custom-component==0.13.372

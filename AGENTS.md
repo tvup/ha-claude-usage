@@ -16,7 +16,7 @@ scripts/                          ← standalone CLI helper
 | File | Role |
 |------|------|
 | `coordinator.py` | `DataUpdateCoordinator` — polls `GET /api/organizations/{org_id}/usage` every 60 s, auto-renews cookies, accumulates `UsageMetrics` |
-| `sensor.py` | 14 usage sensors; `ClaudeUsageSensorDescription` carries a `value_fn` and optional `attrs_fn` |
+| `sensor.py` | 17 usage sensors + one per scoped weekly limit; `ClaudeUsageSensorDescription` carries a `value_fn` and optional `attrs_fn` |
 | `config_flow.py` | Three flows: `user` (initial setup), `reauth_confirm` (triggered by `ConfigEntryAuthFailed`), `reconfigure` (manual update) |
 | `__init__.py` | Entry setup/unload |
 | `diagnostics.py` | `async_get_config_entry_diagnostics` (HA only discovers it in this file) |
@@ -29,7 +29,7 @@ pip install -r requirements-dev.txt
 python3 -m pytest tests/ -v
 ```
 
-Tests use `pytest-homeassistant-custom-component` for HA fixtures and `aioresponses` for HTTP mocking. No real network calls are made.
+Tests use `pytest-homeassistant-custom-component` for HA fixtures and its `aioclient_mock` fixture for HTTP mocking. No real network calls are made.
 
 ## Commit conventions
 

@@ -23,14 +23,19 @@ Polls `claude.ai` at a configurable interval (default: every 60 seconds) and exp
 | Monthly Spend Limit | Monthly spend cap for usage credits | currency |
 | Monthly Spend Used | Usage credits spent this month | currency |
 
-The Session and Weekly usage sensors expose a `resets_at` attribute.
+| Weekly Share Claude Code / Chats / Cowork / Other | Share of your weekly usage per product | % |
+| Weekly \<Model\> Usage | Weekly limit scoped to one model (one sensor per scoped limit on your plan, e.g. `Weekly Fable Usage`) | % |
+
+Session Usage, Weekly Usage and the scoped weekly sensors expose `severity`, `is_active` and `resets_at` as attributes.
+
+Scoped weekly sensors are created from the limits returned at startup — reload the integration if your plan gains a new one.
 To inspect the raw JSON claude.ai returns, download the integration's diagnostics.
 
 All sensors appear under a single **Claude Usage** device.
 
 ## Requirements
 
-- Home Assistant 2024.1 or later
+- Home Assistant 2024.11 or later
 - A Claude.ai account (Pro, Max, Team, or Enterprise plan)
 - Access to your browser DevTools to retrieve session cookies
 
@@ -210,6 +215,30 @@ automation:
 | `Session expired` error | `sessionKey` invalid or expired | Paste a fresh `sessionKey` from DevTools |
 | `Cloudflare token expired` error | `cf_clearance` invalid | Paste a fresh `cf_clearance` from DevTools |
 | Sensors show `unavailable` | First fetch failed at startup | Check **Settings → System → Logs** for details |
+
+---
+
+## Changelog
+
+### 1.2.1
+
+- HTTP requests now go through a session created by Home Assistant instead of a new one per poll.
+- Minimum Home Assistant version is now 2024.11 (the config flow already relied on it).
+- Manifest and translations pass Home Assistant's `hassfest` validation.
+- The project is now released under the MIT license.
+
+### 1.2.0
+
+- **Usage per product** — four new sensors (`Weekly Share Claude Code`, `Chats`, `Cowork`, `Other`) show how your weekly usage is split between products.
+- **Model-scoped weekly limits** — one sensor per scoped limit on your plan (e.g. `Weekly Fable Usage`), with `used_percent_of_weekly` and `allowance_percent_of_weekly` attributes. These replace the `Weekly Sonnet Usage` / `Weekly Opus Usage` sensors on plans where the API no longer fills them; both are kept for plans that still do.
+- **Usage credit in dollars** — `Credit Used`, `Credit Remaining` and `Credit Limit` sensors when your plan includes a dollar-denominated credit.
+- **Limit state as attributes** — `Session Usage`, `Weekly Usage` and the scoped sensors expose `severity`, `is_active` and `resets_at`, handy for automations.
+- Tested against Home Assistant 2026.10; the test suite now runs on Python 3.14.
+
+### 1.1.0
+
+- Per-phase network tracing (DNS, TCP/TLS, headers, first byte) in DEBUG logs.
+- Granular timeouts, with a warning naming the phase where a request stalled.
 
 ---
 

@@ -42,12 +42,42 @@ def _timestamp(value: Any) -> datetime | None:
         return None
 
 
-def _slot_attrs(slot: str) -> Callable[[dict], dict[str, Any]]:
-    return lambda d: {"resets_at": (d.get(slot) or {}).get("resets_at")}
-
-
 def _cents_to_amount(value: Any) -> float | None:
     return round(value / 100, 2) if isinstance(value, (int, float)) else None
+
+
+_SLOT_ATTRS = ("severity", "is_active", "resets_at")
+_SCOPED_ATTRS = (
+    *_SLOT_ATTRS,
+    "used_percent_of_weekly",
+    "allowance_percent_of_weekly",
+)
+
+
+def _slot_attrs(slot: dict | None, keys: tuple[str, ...] = _SLOT_ATTRS) -> dict | None:
+    if not slot:
+        return None
+    return {key: slot.get(key) for key in keys}
+
+
+def _scoped_limit(data: dict, key: str) -> dict | None:
+    return next(
+        (s for s in data.get("scoped_limits") or [] if s.get("key") == key), None
+    )
+
+
+def _scoped_description(scoped: dict) -> ClaudeUsageSensorDescription:
+    """Build the sensor description for one model/surface-scoped weekly limit."""
+    key = scoped["key"]
+    return ClaudeUsageSensorDescription(
+        key=f"weekly_scoped_{key}",
+        name=f"Weekly {scoped['name']} Usage",
+        icon="mdi:robot-outline",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (_scoped_limit(d, key) or {}).get("utilization"),
+        attrs_fn=lambda d: _slot_attrs(_scoped_limit(d, key), _SCOPED_ATTRS),
+    )
 
 
 SENSORS: tuple[ClaudeUsageSensorDescription, ...] = (
@@ -58,7 +88,7 @@ SENSORS: tuple[ClaudeUsageSensorDescription, ...] = (
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: (d.get("session_5h") or {}).get("utilization"),
-        attrs_fn=_slot_attrs("session_5h"),
+        attrs_fn=lambda d: _slot_attrs(d.get("session_5h")),
     ),
     ClaudeUsageSensorDescription(
         key="session_reset_minutes",
@@ -75,7 +105,7 @@ SENSORS: tuple[ClaudeUsageSensorDescription, ...] = (
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: (d.get("weekly") or {}).get("utilization"),
-        attrs_fn=_slot_attrs("weekly"),
+        attrs_fn=lambda d: _slot_attrs(d.get("weekly")),
     ),
     ClaudeUsageSensorDescription(
         key="weekly_reset_minutes",
@@ -166,6 +196,38 @@ SENSORS: tuple[ClaudeUsageSensorDescription, ...] = (
             "used_cents": (d.get("extra_usage") or {}).get("used"),
         },
     ),
+    ClaudeUsageSensorDescription(
+        key="weekly_share_claude_code",
+        name="Weekly Share Claude Code",
+        icon="mdi:console",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (d.get("breakdown") or {}).get("claude_code"),
+    ),
+    ClaudeUsageSensorDescription(
+        key="weekly_share_chat",
+        name="Weekly Share Chats",
+        icon="mdi:chat-outline",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (d.get("breakdown") or {}).get("chat"),
+    ),
+    ClaudeUsageSensorDescription(
+        key="weekly_share_cowork",
+        name="Weekly Share Cowork",
+        icon="mdi:account-group-outline",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (d.get("breakdown") or {}).get("cowork"),
+    ),
+    ClaudeUsageSensorDescription(
+        key="weekly_share_other",
+        name="Weekly Share Other",
+        icon="mdi:dots-horizontal-circle-outline",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda d: (d.get("breakdown") or {}).get("other"),
+    ),
 )
 
 
@@ -176,11 +238,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: ClaudeUsageCoordinator = hass.data[DOMAIN][entry.entry_id]
+    # Scoped weekly limits depend on the plan: one sensor per limit seen at setup
+    scoped = tuple(
+        _scoped_description(s)
+        for s in (coordinator.data or {}).get("scoped_limits") or []
+    )
     async_add_entities(
-        [
-            ClaudeUsageSensor(coordinator, description)
-            for description in SENSORS
-        ]
+        ClaudeUsageSensor(coordinator, description)
+        for description in (*SENSORS, *scoped)
     )
 
 

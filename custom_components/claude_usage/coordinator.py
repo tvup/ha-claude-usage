@@ -12,9 +12,11 @@ from urllib.parse import quote
 import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import slugify
 
 from .const import (
     BASE_URL,
@@ -29,6 +31,8 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_DATA_SESSION = f"{DOMAIN}_session"
 
 # Timeouts détaillés : chaque phase a son propre budget
 _TIMEOUT = aiohttp.ClientTimeout(
@@ -448,6 +452,73 @@ def _usage_credits(payloads: dict) -> dict:
     }
 
 
+def _with_limit(slot: dict | None, raw: dict, kind: str) -> dict | None:
+    """Complète un slot avec la sévérité et l'état actif de l'entrée `limits` associée."""
+    if slot is None:
+        return None
+    limit = next(
+        (l for l in raw.get("limits") or [] if l.get("kind") == kind), {}
+    )
+    return {
+        **slot,
+        "severity": limit.get("severity"),
+        "is_active": limit.get("is_active"),
+    }
+
+
+def _parse_scoped_limits(raw: dict) -> list[dict]:
+    """Extrait les quotas hebdomadaires restreints à un modèle ou une surface."""
+    shares = {
+        share.get("limit_index"): share
+        for share in raw.get("weekly_scoped_shares") or []
+    }
+    scoped = []
+    for index, limit in enumerate(raw.get("limits") or []):
+        if limit.get("kind") != "weekly_scoped":
+            continue
+        scope = limit.get("scope") or {}
+        model = scope.get("model") or {}
+        surface = scope.get("surface")
+        name = (
+            model.get("display_name")
+            or model.get("id")
+            or (surface if isinstance(surface, str) else None)
+            or f"Scope {index}"
+        )
+        share = shares.get(index) or {}
+        resets_at = limit.get("resets_at")
+        scoped.append(
+            {
+                "key": slugify(name),
+                "name": name,
+                "utilization": limit.get("percent"),
+                "resets_at": resets_at,
+                "resets_in_minutes": _minutes_until(resets_at) if resets_at else None,
+                "severity": limit.get("severity"),
+                "is_active": limit.get("is_active"),
+                "used_percent_of_weekly": share.get("used_percent_of_weekly"),
+                "allowance_percent_of_weekly": share.get("allowance_percent_of_weekly"),
+            }
+        )
+    return scoped
+
+
+def _parse_credit(raw: dict) -> dict | None:
+    """Extrait l'enveloppe en dollars (`iguana_necktie`), ou None si absente."""
+    entry = raw.get("iguana_necktie")
+    if not entry or entry.get("limit_dollars") is None:
+        return None
+    resets_at = entry.get("resets_at")
+    return {
+        "used": entry.get("used_dollars"),
+        "remaining": entry.get("remaining_dollars"),
+        "limit": entry.get("limit_dollars"),
+        "utilization": entry.get("utilization"),
+        "resets_at": resets_at,
+        "resets_in_minutes": _minutes_until(resets_at) if resets_at else None,
+    }
+
+
 def _transform(raw: dict, extras: dict | None = None) -> dict:
     """Transforme la réponse brute de l'API en structure attendue par les sensors.
 
@@ -463,9 +534,17 @@ def _transform(raw: dict, extras: dict | None = None) -> dict:
     limit = _first(extra.get("monthly_limit"), overage.get("monthly_credit_limit"))
     enabled = _first(extra.get("is_enabled"), overage.get("is_enabled"), False)
     currency = _first(extra.get("currency"), overage.get("currency"))
+    breakdown = raw.get("seven_day_breakdown") or {}
     return {
-        "session_5h": _parse_slot(raw, "five_hour"),
-        "weekly": _parse_slot(raw, "seven_day"),
+        "session_5h": _with_limit(_parse_slot(raw, "five_hour"), raw, "session"),
+        "weekly": _with_limit(_parse_slot(raw, "seven_day"), raw, "weekly_all"),
+        "scoped_limits": _parse_scoped_limits(raw),
+        "breakdown": {
+            row["key"]: row.get("percent")
+            for row in breakdown.get("rows") or []
+            if row.get("key")
+        },
+        "credit": _parse_credit(raw),
         "weekly_sonnet": _parse_slot(raw, "seven_day_sonnet"),
         "weekly_opus": _parse_slot(raw, "seven_day_opus"),
         "extra_usage": {
@@ -534,7 +613,23 @@ async def _fetch_optional(
 # Requête HTTP partagée (validate_credentials + coordinator)
 # ---------------------------------------------------------------------------
 
+@callback
+def _get_session(hass: HomeAssistant) -> aiohttp.ClientSession:
+    """Retourne la session HTTP du plugin, créée via Home Assistant au premier appel.
+
+    Sans cookie jar : les cookies sont envoyés explicitement dans le header.
+    """
+    if (session := hass.data.get(_DATA_SESSION)) is None:
+        session = hass.data[_DATA_SESSION] = async_create_clientsession(
+            hass,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trace_configs=[_build_trace_config()],
+        )
+    return session
+
+
 async def _fetch_usage(
+    hass: HomeAssistant,
     session_key: str,
     cf_clearance: str,
     org_id: str,
@@ -564,77 +659,77 @@ async def _fetch_usage(
     _LOGGER.debug("[FETCH] Headers envoyés (secrets masqués): %s", _safe_headers(headers))
 
     trace_data: dict = {}
-    trace_config = _build_trace_config()
+
+    session = _get_session(hass)
 
     try:
-        async with aiohttp.ClientSession(trace_configs=[trace_config]) as session:
-            async with session.get(
-                url,
-                headers=headers,
-                timeout=_TIMEOUT,
-                allow_redirects=False,
-                trace_request_ctx=trace_data,
-            ) as resp:
-                _LOGGER.debug(
-                    "[HTTP] Réponse reçue : status=%d, content-type=%s, "
-                    "cookies présents=%s, headers=%s",
+        async with session.get(
+            url,
+            headers=headers,
+            timeout=_TIMEOUT,
+            allow_redirects=False,
+            trace_request_ctx=trace_data,
+        ) as resp:
+            _LOGGER.debug(
+                "[HTTP] Réponse reçue : status=%d, content-type=%s, "
+                "cookies présents=%s, headers=%s",
+                resp.status,
+                resp.content_type,
+                list(resp.cookies.keys()),
+                dict(resp.headers),
+            )
+
+            # Redirection → session expirée
+            if resp.status == 302:
+                location = resp.headers.get("Location", "(inconnu)")
+                _LOGGER.warning(
+                    "[AUTH] Redirection 302 vers '%s' — session expirée ou cookie invalide",
+                    location,
+                )
+                raise ConfigEntryAuthFailed("session_expired")
+
+            # Accès refusé — distinguer Cloudflare d'une expiration de session
+            if resp.status in (401, 403):
+                body = await resp.text()
+                cf_blocked = any(
+                    x in body.lower()
+                    for x in ("cloudflare", "just a moment", "cf-ray", "turnstile")
+                )
+                _LOGGER.warning(
+                    "[AUTH] Status %d — cloudflare_block=%s | Extrait corps: %.400s",
                     resp.status,
-                    resp.content_type,
-                    list(resp.cookies.keys()),
-                    dict(resp.headers),
+                    cf_blocked,
+                    body,
+                )
+                raise ConfigEntryAuthFailed(
+                    "cf_clearance_expired" if cf_blocked else "session_expired"
                 )
 
-                # Redirection → session expirée
-                if resp.status == 302:
-                    location = resp.headers.get("Location", "(inconnu)")
-                    _LOGGER.warning(
-                        "[AUTH] Redirection 302 vers '%s' — session expirée ou cookie invalide",
-                        location,
-                    )
-                    raise ConfigEntryAuthFailed("session_expired")
+            if resp.status != 200:
+                body_preview = (await resp.text())[:400]
+                _LOGGER.warning(
+                    "[HTTP] Status inattendu %d | Extrait: %s",
+                    resp.status,
+                    body_preview,
+                )
+                raise UpdateFailed(f"HTTP {resp.status} inattendu")
 
-                # Accès refusé — distinguer Cloudflare d'une expiration de session
-                if resp.status in (401, 403):
-                    body = await resp.text()
-                    cf_blocked = any(
-                        x in body.lower()
-                        for x in ("cloudflare", "just a moment", "cf-ray", "turnstile")
-                    )
-                    _LOGGER.warning(
-                        "[AUTH] Status %d — cloudflare_block=%s | Extrait corps: %.400s",
-                        resp.status,
-                        cf_blocked,
-                        body,
-                    )
-                    raise ConfigEntryAuthFailed(
-                        "cf_clearance_expired" if cf_blocked else "session_expired"
-                    )
+            body = await resp.text()
+            try:
+                raw = json.loads(body)
+            except ValueError:
+                _LOGGER.warning(
+                    "[JSON] Réponse non-JSON (content-type=%s): %.300s",
+                    resp.content_type,
+                    body,
+                )
+                raise UpdateFailed("Réponse non-JSON de l'API")
 
-                if resp.status != 200:
-                    body_preview = (await resp.text())[:400]
-                    _LOGGER.warning(
-                        "[HTTP] Status inattendu %d | Extrait: %s",
-                        resp.status,
-                        body_preview,
-                    )
-                    raise UpdateFailed(f"HTTP {resp.status} inattendu")
+            _LOGGER.debug("[JSON] Réponse brute: %s", raw)
+            cookies = resp.cookies
 
-                body = await resp.text()
-                try:
-                    raw = json.loads(body)
-                except ValueError:
-                    _LOGGER.warning(
-                        "[JSON] Réponse non-JSON (content-type=%s): %.300s",
-                        resp.content_type,
-                        body,
-                    )
-                    raise UpdateFailed("Réponse non-JSON de l'API")
-
-                _LOGGER.debug("[JSON] Réponse brute: %s", raw)
-                cookies = resp.cookies
-
-            extras = await _fetch_optional(session, headers, org_id)
-            return _transform(raw, extras), cookies
+        extras = await _fetch_optional(session, headers, org_id)
+        return _transform(raw, extras), cookies
 
     except ConfigEntryAuthFailed:
         raise
@@ -693,14 +788,14 @@ async def _fetch_usage(
 # ---------------------------------------------------------------------------
 
 async def validate_credentials(
-    session_key: str, cf_clearance: str, org_id: str
+    hass: HomeAssistant, session_key: str, cf_clearance: str, org_id: str
 ) -> dict:
     """Valide les credentials via un vrai appel API.
 
     Retourne (données_parsées, cookies).
     Lève ConfigEntryAuthFailed ou aiohttp.ClientError en cas d'échec.
     """
-    return await _fetch_usage(session_key, cf_clearance, org_id)
+    return await _fetch_usage(hass, session_key, cf_clearance, org_id)
 
 
 # ---------------------------------------------------------------------------
@@ -744,7 +839,9 @@ class ClaudeUsageCoordinator(DataUpdateCoordinator[dict]):
         t_start = time.monotonic()
 
         try:
-            data, cookies = await _fetch_usage(session_key, cf_clearance, org_id)
+            data, cookies = await _fetch_usage(
+                self.hass, session_key, cf_clearance, org_id
+            )
         except (ConfigEntryAuthFailed, UpdateFailed):
             self.metrics.failed_requests += 1
             raise
